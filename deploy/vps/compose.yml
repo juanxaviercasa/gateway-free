@@ -2,7 +2,10 @@ name: freellmapi
 
 services:
   freellmapi:
-    image: ghcr.io/tashfeenahmed/freellmapi:latest
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    image: freellmapi-custom:latest
     container_name: freellmapi
     env_file:
       - .env

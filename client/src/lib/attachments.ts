@@ -1,18 +1,29 @@
-// Playground file attachments (#325). Two kinds only, on purpose:
+// Playground file attachments (#325 + document extraction support).
 //
+// Three attachment kinds:
 //   - images (png/jpeg/webp/gif) → downscaled in the browser and sent as an
 //     OpenAI `image_url` data-URI content part, which the server already
 //     accepts and routes to a vision-capable model (server/src/lib/content.ts).
-//   - text-like files (txt/md/csv/tsv/json/log) → inlined into the message text
-//     as a fenced block labelled with the filename.
-//
-// Binary documents (pdf/xlsx/docx) are deliberately NOT handled here: extracting
-// their text needs a parser, and that is a separate piece of work.
+//   - documents (pdf/docx/xlsx/xlsm/pptx/odt/ods/odp/rtf) → text/tables are
+//     extracted in the browser (up to MAX_DOCUMENT_BYTES raw, capped at
+//     MAX_EXTRACTED_CHARS extracted text) and inlined into the prompt.
+//   - text/code files (txt/md/csv/tsv/json/log/xml/yaml/html/py/js/ts/sql/...) →
+//     inlined directly into the message text as a fenced block labelled with
+//     the filename.
 //
 // The caps below exist because every request leaves through a FREE-TIER
 // provider: base64 images inflate the prompt ~33%, and free tiers have small
-// per-request body limits and tight token budgets. They are intentionally
-// conservative — a 1024px edge is enough for a model to read a screenshot.
+// per-request body limits and tight token budgets.
+
+import {
+  DocumentExtractError,
+  MAX_DOCUMENT_BYTES,
+  MAX_EXTRACTED_CHARS,
+  extractDocumentBytes,
+  type DocumentFormat,
+} from './document-extract'
+
+export { MAX_DOCUMENT_BYTES, MAX_EXTRACTED_CHARS }
 
 /** Longest edge, in pixels, an attached image is downscaled to. */
 export const MAX_IMAGE_EDGE = 1024
@@ -20,18 +31,47 @@ export const MAX_IMAGE_EDGE = 1024
 export const MAX_IMAGE_BYTES = 1_200_000
 /** Cap for all images on a single message. */
 export const MAX_TOTAL_IMAGE_BYTES = 3_000_000
-/** Cap for one text-like file, before inlining it into the prompt. */
+/** Cap for one plain-text/code file, before inlining it into the prompt. */
 export const MAX_TEXT_BYTES = 128_000
 /** Attachments allowed on a single message. */
 export const MAX_ATTACHMENTS = 5
 
 export const IMAGE_MIME_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif']
-export const TEXT_EXTENSIONS = ['txt', 'md', 'markdown', 'csv', 'tsv', 'json', 'log']
+export const IMAGE_EXTENSIONS = ['png', 'jpg', 'jpeg', 'webp', 'gif']
+
+export const DOCUMENT_EXTENSIONS = ['pdf', 'docx', 'xlsx', 'xlsm', 'pptx', 'odt', 'ods', 'odp', 'rtf']
+export const DOCUMENT_MIME_TYPES = [
+  'application/pdf',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.ms-excel.sheet.macroenabled.12',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  'application/vnd.oasis.opendocument.text',
+  'application/vnd.oasis.opendocument.spreadsheet',
+  'application/vnd.oasis.opendocument.presentation',
+  'application/rtf',
+  'text/rtf',
+]
+
+export const TEXT_EXTENSIONS = [
+  'txt', 'md', 'markdown', 'csv', 'tsv', 'json', 'log',
+  'xml', 'yaml', 'yml', 'toml', 'ini',
+  'html', 'htm', 'css',
+  'js', 'jsx', 'mjs', 'cjs', 'ts', 'tsx',
+  'py', 'sql', 'sh', 'ps1', 'java', 'c', 'cpp', 'h', 'cs', 'go', 'rs', 'php', 'rb',
+  'tex', 'srt', 'vtt',
+]
 
 /** `accept` for the file input — mirrors what classifyFile() lets through. */
-export const ACCEPT_ATTRIBUTE = [...IMAGE_MIME_TYPES, ...TEXT_EXTENSIONS.map(e => `.${e}`)].join(',')
+export const ACCEPT_ATTRIBUTE = [
+  ...IMAGE_MIME_TYPES,
+  ...IMAGE_EXTENSIONS.map(e => `.${e}`),
+  ...DOCUMENT_MIME_TYPES,
+  ...DOCUMENT_EXTENSIONS.map(e => `.${e}`),
+  ...TEXT_EXTENSIONS.map(e => `.${e}`),
+].join(',')
 
-export type AttachmentKind = 'image' | 'text'
+export type AttachmentKind = 'image' | 'text' | 'document'
 
 export interface Attachment {
   id: string
@@ -39,8 +79,10 @@ export interface Attachment {
   name: string
   /** Downscaled data URI — images only. */
   dataUrl?: string
-  /** Decoded UTF-8 contents — text-like files only. */
+  /** Decoded UTF-8 or extracted document text — text & document files. */
   text?: string
+  /** True when extracted document text was truncated to fit context limits. */
+  truncated?: boolean
 }
 
 /** OpenAI multimodal content parts, exactly as the proxy expects them. */
@@ -53,18 +95,53 @@ export function fileExtension(name: string): string {
   return dot === -1 ? '' : name.slice(dot + 1).toLowerCase()
 }
 
+const MIME_TO_DOC_FORMAT: Record<string, DocumentFormat> = {
+  'application/pdf': 'pdf',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'xlsx',
+  'application/vnd.ms-excel.sheet.macroenabled.12': 'xlsx',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'pptx',
+  'application/vnd.oasis.opendocument.text': 'odt',
+  'application/vnd.oasis.opendocument.spreadsheet': 'ods',
+  'application/vnd.oasis.opendocument.presentation': 'odp',
+  'application/rtf': 'rtf',
+  'text/rtf': 'rtf',
+}
+
+const EXT_TO_DOC_FORMAT: Record<string, DocumentFormat> = {
+  pdf: 'pdf',
+  docx: 'docx',
+  xlsx: 'xlsx',
+  xlsm: 'xlsx',
+  pptx: 'pptx',
+  odt: 'odt',
+  ods: 'ods',
+  odp: 'odp',
+  rtf: 'rtf',
+}
+
+export function documentFormatFor(file: { name: string; type?: string }): DocumentFormat | null {
+  const ext = fileExtension(file.name)
+  if (ext in EXT_TO_DOC_FORMAT) return EXT_TO_DOC_FORMAT[ext]!
+  const type = (file.type ?? '').toLowerCase()
+  if (type in MIME_TO_DOC_FORMAT) return MIME_TO_DOC_FORMAT[type]!
+  return null
+}
+
 // Type sniffing is extension-first because browsers report inconsistent MIME
-// types for text-like files (empty string for .md, application/vnd.ms-excel for
-// .csv on Windows). Anything we don't recognize is rejected loudly rather than
+// types for text-like and Office files (empty string for .md,
+// application/vnd.ms-excel for .csv on Windows, generic octet-stream for
+// .docx/.xlsx). Anything we don't recognize is rejected loudly rather than
 // guessed at.
 export function classifyFile(file: { name: string; type?: string }): AttachmentKind | null {
   const type = (file.type ?? '').toLowerCase()
-  if (IMAGE_MIME_TYPES.includes(type)) return 'image'
   const ext = fileExtension(file.name)
+  if (IMAGE_MIME_TYPES.includes(type) || IMAGE_EXTENSIONS.includes(ext)) return 'image'
+  if (documentFormatFor(file) !== null) return 'document'
   if (TEXT_EXTENSIONS.includes(ext)) return 'text'
   if (!type && ext === '') return null
   if (type.startsWith('text/')) return 'text'
-  if (type === 'application/json') return 'text'
+  if (type === 'application/json' || type === 'application/xml' || type === 'application/javascript') return 'text'
   return null
 }
 
@@ -80,7 +157,19 @@ export function fitWithin(width: number, height: number, maxEdge = MAX_IMAGE_EDG
 }
 
 const FENCE_LANGUAGE: Record<string, string> = {
-  md: 'markdown', markdown: 'markdown', json: 'json', csv: 'csv', tsv: 'tsv', log: 'text', txt: 'text',
+  md: 'markdown', markdown: 'markdown',
+  docx: 'markdown', odt: 'markdown',
+  xlsx: 'csv', xlsm: 'csv', ods: 'csv',
+  json: 'json', csv: 'csv', tsv: 'tsv', log: 'text', txt: 'text',
+  pdf: 'text', pptx: 'text', odp: 'text', rtf: 'text',
+  xml: 'xml', yaml: 'yaml', yml: 'yaml', toml: 'toml', ini: 'ini',
+  html: 'html', htm: 'html', css: 'css',
+  js: 'javascript', jsx: 'jsx', mjs: 'javascript', cjs: 'javascript',
+  ts: 'typescript', tsx: 'tsx',
+  py: 'python', sql: 'sql', sh: 'bash', ps1: 'powershell',
+  java: 'java', c: 'c', cpp: 'cpp', h: 'c', cs: 'csharp',
+  go: 'go', rs: 'rust', php: 'php', rb: 'ruby',
+  tex: 'latex', srt: 'text', vtt: 'text',
 }
 
 export function fenceLanguage(name: string): string {
@@ -98,13 +187,15 @@ export function inlineTextAttachment(name: string, text: string): string {
 
 /**
  * The user-visible message text: what was typed, followed by one fenced block
- * per text-like attachment. Text files live in the prompt itself, so the chat
- * transcript shows exactly what the model was given.
+ * per text-like or extracted document attachment. Text lives in the prompt
+ * itself, so the chat transcript shows exactly what the model was given.
  */
 export function composeText(text: string, attachments: Attachment[] = []): string {
   return [
     text.trim(),
-    ...attachments.filter(a => a.kind === 'text').map(a => inlineTextAttachment(a.name, a.text ?? '')),
+    ...attachments
+      .filter(a => a.kind === 'text' || a.kind === 'document')
+      .map(a => inlineTextAttachment(a.name, a.text ?? '')),
   ].filter(Boolean).join('\n\n')
 }
 
@@ -144,7 +235,7 @@ export function formatBytes(bytes: number): string {
 // touches the DOM (canvas/FileReader) and is exercised by hand, while the pure
 // helpers above carry the unit tests.
 
-export type AttachmentErrorReason = 'unsupported' | 'too-large' | 'unreadable'
+export type AttachmentErrorReason = 'unsupported' | 'too-large' | 'unreadable' | 'empty'
 
 export class AttachmentError extends Error {
   reason: AttachmentErrorReason
@@ -195,6 +286,23 @@ export async function readTextAttachment(file: File): Promise<string> {
   try {
     return await file.text()
   } catch {
+    throw new AttachmentError('unreadable')
+  }
+}
+
+/** Extract text/tables from a PDF or Office document (up to MAX_DOCUMENT_BYTES). */
+export async function readDocumentAttachment(file: File): Promise<{ text: string; truncated: boolean }> {
+  const format = documentFormatFor(file)
+  if (!format) throw new AttachmentError('unsupported')
+  if (file.size > MAX_DOCUMENT_BYTES) throw new AttachmentError('too-large')
+  try {
+    const buffer = await file.arrayBuffer()
+    const extracted = await extractDocumentBytes(new Uint8Array(buffer), format)
+    return { text: extracted.text, truncated: extracted.truncated }
+  } catch (err) {
+    if (err instanceof DocumentExtractError) {
+      throw new AttachmentError(err.reason)
+    }
     throw new AttachmentError('unreadable')
   }
 }

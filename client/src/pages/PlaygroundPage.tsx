@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect, useMemo, useCallback, type ReactNode } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { ChevronRight, CircleAlert, FileText, Globe, X } from 'lucide-react'
+import { ChevronRight, CircleAlert, FileSpreadsheet, FileText, Globe, Presentation, X } from 'lucide-react'
 import { apiFetch } from '@/lib/api'
 import { buildModelOptions } from '@/lib/model-groups'
 import type { Chain } from '@/components/chain-manager'
@@ -15,6 +15,7 @@ import {
   ACCEPT_ATTRIBUTE,
   AttachmentError,
   MAX_ATTACHMENTS,
+  MAX_DOCUMENT_BYTES,
   MAX_IMAGE_BYTES,
   MAX_TEXT_BYTES,
   MAX_TOTAL_IMAGE_BYTES,
@@ -22,7 +23,9 @@ import {
   classifyFile,
   composeText,
   dataUrlBytes,
+  fileExtension,
   formatBytes,
+  readDocumentAttachment,
   readImageAttachment,
   readTextAttachment,
   toMessageContent,
@@ -790,18 +793,30 @@ export default function PlaygroundPage() {
           }
           imageBytes += dataUrlBytes(dataUrl)
           accepted.push({ id: `${Date.now()}-${accepted.length}-${file.name}`, kind, name: file.name, dataUrl })
+        } else if (kind === 'document') {
+          const { text, truncated } = await readDocumentAttachment(file)
+          accepted.push({ id: `${Date.now()}-${accepted.length}-${file.name}`, kind, name: file.name, text, truncated })
+          if (truncated) {
+            toast.info(t('playground.attachTruncated', { name: file.name }))
+          }
         } else {
           const text = await readTextAttachment(file)
           accepted.push({ id: `${Date.now()}-${accepted.length}-${file.name}`, kind, name: file.name, text })
         }
       } catch (err) {
         const reason = err instanceof AttachmentError ? err.reason : 'unreadable'
-        toast.error(reason === 'too-large'
-          ? t('playground.attachTooLarge', {
-              name: file.name,
-              max: formatBytes(kind === 'image' ? MAX_IMAGE_BYTES : MAX_TEXT_BYTES),
-            })
-          : t('playground.attachFailed', { name: file.name }))
+        if (reason === 'too-large') {
+          const maxBytes = kind === 'image'
+            ? MAX_IMAGE_BYTES
+            : kind === 'document'
+              ? MAX_DOCUMENT_BYTES
+              : MAX_TEXT_BYTES
+          toast.error(t('playground.attachTooLarge', { name: file.name, max: formatBytes(maxBytes) }))
+        } else if (reason === 'empty') {
+          toast.error(t('playground.attachEmpty', { name: file.name }))
+        } else {
+          toast.error(t('playground.attachFailed', { name: file.name }))
+        }
       }
     }
     if (accepted.length > 0) setAttachments(prev => [...prev, ...accepted])
@@ -1225,12 +1240,26 @@ export default function PlaygroundPage() {
         >
           {attachments.length > 0 && (
             <div className="mb-2 flex flex-wrap gap-2">
-              {attachments.map(a => (
+              {attachments.map(a => {
+                const ext = fileExtension(a.name)
+                const isSheet = ext === 'xlsx' || ext === 'xlsm' || ext === 'ods' || ext === 'csv' || ext === 'tsv'
+                const isSlide = ext === 'pptx' || ext === 'odp'
+                const isPdf = ext === 'pdf'
+                const isWord = ext === 'docx' || ext === 'odt' || ext === 'rtf'
+                return (
                 <div key={a.id} className="relative flex items-center gap-1.5 rounded-lg border bg-background py-1 pl-1.5 pr-6 text-xs">
                   {a.kind === 'image' && a.dataUrl
                     ? <img src={a.dataUrl} alt="" className="size-8 rounded object-cover" />
-                    : <FileText className="size-4 shrink-0 text-muted-foreground" />}
-                  <span className="max-w-[140px] truncate">{a.name}</span>
+                    : isSheet
+                      ? <FileSpreadsheet className="size-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                      : isSlide
+                        ? <Presentation className="size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                        : isPdf
+                          ? <FileText className="size-4 shrink-0 text-rose-600 dark:text-rose-400" />
+                          : isWord
+                            ? <FileText className="size-4 shrink-0 text-sky-600 dark:text-sky-400" />
+                            : <FileText className="size-4 shrink-0 text-muted-foreground" />}
+                  <span className="max-w-[160px] truncate" title={a.name}>{a.name}</span>
                   <button
                     type="button"
                     aria-label={t('common.remove')}
@@ -1241,7 +1270,8 @@ export default function PlaygroundPage() {
                     <X className="size-3.5" />
                   </button>
                 </div>
-              ))}
+                )
+              })}
             </div>
           )}
           {modelBlindToImages && (
